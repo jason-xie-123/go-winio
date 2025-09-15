@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -163,6 +164,41 @@ func (s pipeAddress) String() string {
 	return string(s)
 }
 
+type OSVersion struct {
+	Major           uint32
+	Minor           uint32
+	Build           uint32
+	OSVersionString string
+}
+
+var (
+	cachedOSVersion     *OSVersion
+	onceCachedOSVersion sync.Once
+)
+
+func getOSVersion() *OSVersion {
+	onceCachedOSVersion.Do(func() {
+		v := windows.RtlGetVersion()
+		cachedOSVersion = &OSVersion{
+			Major:           v.MajorVersion,
+			Minor:           v.MinorVersion,
+			Build:           v.BuildNumber,
+			OSVersionString: fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber),
+		}
+	})
+	return cachedOSVersion
+}
+
+func isWin7() bool {
+	osVersion := getOSVersion()
+
+	if osVersion.Major == 6 && osVersion.Minor == 1 {
+		return true
+	}
+
+	return false
+}
+
 // tryDialPipe attempts to dial the pipe at `path` until `ctx` cancellation or timeout.
 func tryDialPipe(ctx context.Context, path *string, access fs.AccessMask) (syscall.Handle, error) {
 	for {
@@ -170,12 +206,18 @@ func tryDialPipe(ctx context.Context, path *string, access fs.AccessMask) (sysca
 		case <-ctx.Done():
 			return syscall.Handle(0), ctx.Err()
 		default:
+			var attrs fs.FileFlagOrAttribute
+			if isWin7() {
+				attrs = fs.SECURITY_SQOS_PRESENT | fs.SECURITY_ANONYMOUS
+			} else {
+				attrs = fs.FILE_FLAG_OVERLAPPED | fs.SECURITY_SQOS_PRESENT | fs.SECURITY_ANONYMOUS
+			}
 			wh, err := fs.CreateFile(*path,
 				access,
 				0,   // mode
 				nil, // security attributes
 				fs.OPEN_EXISTING,
-				fs.FILE_FLAG_OVERLAPPED|fs.SECURITY_SQOS_PRESENT|fs.SECURITY_ANONYMOUS,
+				attrs,
 				0, // template file handle
 			)
 			h := syscall.Handle(wh)
